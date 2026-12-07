@@ -21,8 +21,9 @@ import { BottomNavigation } from './components/BottomNavigation';
 import { StarShowerCelebrationModal } from './components/Celebration/StarShowerCelebrationModal';
 import { triggerStarShower } from './utils/starShower';
 import { FirestoreService } from './services/firestoreService';
-import { testConnection, db } from './firebase';
+import { testConnection, db, auth } from './firebase';
 import { getDoc, doc } from 'firebase/firestore';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   Sparkles,
   BookOpen,
@@ -44,14 +45,13 @@ export default function App() {
 
   // User auth state
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => AuthService.getCurrentUser());
+  const [firebaseUid, setFirebaseUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
   const [loginModalRole, setLoginModalRole] = useState<'student' | 'teacher'>('student');
+  const [loginModalView, setLoginModalView] = useState<'login' | 'register'>('login');
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
 
-  const [selectedGrade, setSelectedGrade] = useState<GradeLevel>(() => {
-    const user = AuthService.getCurrentUser();
-    return user?.grade || 3;
-  });
+  const [selectedGrade, setSelectedGrade] = useState<GradeLevel | 'all'>('all');
   const [selectedTopicId, setSelectedTopicId] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeLesson, setActiveLesson] = useState<Lesson | null>(null);
@@ -85,6 +85,11 @@ export default function App() {
     setBannerConfig(StorageService.getBannerConfig());
   };
 
+  // All published online lessons
+  const publishedLessons = useMemo(() => {
+    return lessons.filter((l) => l.isPublished !== false && l.status !== 'draft');
+  }, [lessons]);
+
   // Grade Statistics (total & completed)
   const gradeStats = useMemo(() => {
     const stats: Record<GradeLevel, { total: number; completed: number }> = {
@@ -93,40 +98,41 @@ export default function App() {
       5: { total: 0, completed: 0 },
     };
 
-    lessons.forEach((l) => {
-      if (stats[l.grade]) {
-        stats[l.grade].total++;
+    publishedLessons.forEach((l) => {
+      const g = Number(l.grade) as GradeLevel;
+      if (stats[g]) {
+        stats[g].total++;
         if (progress.completedLessons.includes(l.id)) {
-          stats[l.grade].completed++;
+          stats[g].completed++;
         }
       }
     });
 
     return stats;
-  }, [lessons, progress]);
+  }, [publishedLessons, progress]);
 
-  // Topics for the selected grade
+  // Topics for the selected grade (or all grades)
   const currentGradeTopics = useMemo(() => {
     return topics
-      .filter((t) => t.grade === selectedGrade)
-      .sort((a, b) => a.id.localeCompare(b.id));
+      .filter((t) => selectedGrade === 'all' || Number(t.grade) === Number(selectedGrade))
+      .sort((a, b) => Number(a.grade) - Number(b.grade) || a.id.localeCompare(b.id));
   }, [topics, selectedGrade]);
 
   // Filtered lessons for display
   const displayedLessons = useMemo(() => {
-    return lessons
-      .filter((l) => l.grade === selectedGrade)
+    return publishedLessons
+      .filter((l) => selectedGrade === 'all' || Number(l.grade) === Number(selectedGrade))
       .filter((l) => selectedTopicId === 'all' || l.topicId === selectedTopicId)
       .filter((l) => {
         if (!searchQuery.trim()) return true;
         const q = searchQuery.toLowerCase();
         return (
-          l.title.toLowerCase().includes(q) ||
+          (l.title || '').toLowerCase().includes(q) ||
           (l.description && l.description.toLowerCase().includes(q))
         );
       })
-      .sort((a, b) => a.order - b.order);
-  }, [lessons, selectedGrade, selectedTopicId, searchQuery]);
+      .sort((a, b) => Number(a.grade) - Number(b.grade) || (a.order || 0) - (b.order || 0));
+  }, [publishedLessons, selectedGrade, selectedTopicId, searchQuery]);
 
   // Real-time study timer for active lesson
   useEffect(() => {
@@ -153,17 +159,44 @@ export default function App() {
     return () => clearInterval(interval);
   }, [activeLesson, activeSection]);
 
-  // Real-time Firestore synchronization for lessons, topics, and user progress
+  // Track Firebase Auth state changes so newly registered/signed-in students hydrate immediately
   useEffect(() => {
     testConnection().catch(console.warn);
-    FirestoreService.seedInitialDataIfNeeded().catch(console.warn);
+    const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
+      setFirebaseUid(fbUser?.uid || null);
+      if (fbUser) {
+        try {
+          const snap = await getDoc(doc(db, 'users', fbUser.uid));
+          if (snap.exists()) {
+            const profile = snap.data() as UserAccount;
+            setCurrentUser(profile);
+            AuthService.setCurrentUser(profile);
+          }
+        } catch (e) {
+          console.warn('[Firestore] Auth profile hydrate notice:', e);
+        }
+      }
+    });
+    return () => unsubAuth();
+  }, []);
 
-    // Live real-time subscription for lessons from Firestore
+  // Real-time Firestore synchronization for lessons, topics, banner, and user progress
+  useEffect(() => {
+    if (firebaseUid) {
+      FirestoreService.seedInitialDataIfNeeded().catch(console.warn);
+    }
+
+    // Live real-time subscription for ALL online lessons from Firestore
     const unsubLessons = FirestoreService.subscribeLessons(
       (firestoreLessons) => {
-        if (Array.isArray(firestoreLessons)) {
+        if (Array.isArray(firestoreLessons) && firestoreLessons.length > 0) {
           setLessons(firestoreLessons);
           StorageService.saveLessons(firestoreLessons);
+          // Keep currently opened lesson updated in real time if edited by teacher
+          setActiveLesson((prev) => {
+            if (!prev) return null;
+            return firestoreLessons.find((l) => l.id === prev.id) || prev;
+          });
         }
       },
       (err) => console.warn('[Firestore] Live lessons subscription notice:', err)
@@ -176,36 +209,45 @@ export default function App() {
           setTopics(firestoreTopics);
           StorageService.saveTopics(firestoreTopics);
         }
-      }
+      },
+      (err) => console.warn('[Firestore] Live topics subscription notice:', err)
     );
 
-    // Live real-time subscription for banner configuration from Firestore
+    // Live real-time subscription for banner configuration (local cache only, never writes back!)
     const unsubBanner = FirestoreService.subscribeBannerConfig(
       (firestoreBanner) => {
         if (firestoreBanner) {
           setBannerConfig(firestoreBanner);
-          StorageService.saveBannerConfig(firestoreBanner);
+          StorageService.cacheBannerConfig(firestoreBanner);
         }
-      }
+      },
+      (err) => console.warn('[Firestore] Live banner subscription notice:', err)
     );
 
-    const user = AuthService.getCurrentUser();
-    if (user) {
-      FirestoreService.getUserProgress(user.id)
-        .then((saved) => {
-          if (saved) {
-            setProgress(saved);
+    // Real-time user progress subscription for authenticated Firebase student/admin
+    let unsubProgress: (() => void) | undefined;
+    if (firebaseUid) {
+      unsubProgress = FirestoreService.subscribeUserProgress(
+        firebaseUid,
+        (saved) => {
+          setProgress(saved);
+          try {
+            localStorage.setItem('hoc_lieu_tin_hoc_progress_v1', JSON.stringify(saved));
+          } catch {
+            // ignore storage errors
           }
-        })
-        .catch(console.warn);
+        },
+        (err) => console.warn('[Firestore] Progress subscription notice:', err)
+      );
     }
 
     return () => {
       unsubLessons();
       unsubTopics();
       unsubBanner();
+      if (unsubProgress) unsubProgress();
     };
-  }, []);
+  }, [firebaseUid]);
 
   // Periodic auto-save study session every 10 seconds
   useEffect(() => {
@@ -366,7 +408,7 @@ export default function App() {
     }
   };
 
-  // Login handler
+  // Login / Register success handler
   const handleLoginSuccess = async (user: UserAccount) => {
     let activeUser = user;
     try {
@@ -381,9 +423,12 @@ export default function App() {
     setCurrentUser(activeUser);
     AuthService.setCurrentUser(activeUser);
 
-    if (activeUser.grade) {
-      setSelectedGrade(activeUser.grade);
-    }
+    // Reset filters so newly registered or signed-in students immediately see all online lessons
+    setSelectedGrade('all');
+    setSelectedTopicId('all');
+    setSearchQuery('');
+    setActiveLesson(null);
+
     // Load student's own progress from Firestore
     FirestoreService.getUserProgress(activeUser.id)
       .then((saved) => {
@@ -411,9 +456,10 @@ export default function App() {
     const logged = await AuthService.quickDemoLogin(demoAccount.username);
     if (logged) {
       setCurrentUser(logged);
-      if (logged.grade) {
-        setSelectedGrade(logged.grade);
-      }
+      setSelectedGrade('all');
+      setSelectedTopicId('all');
+      setSearchQuery('');
+      setActiveLesson(null);
       FirestoreService.getUserProgress(logged.id)
         .then((saved) => {
           if (saved) setProgress(saved);
@@ -462,6 +508,7 @@ export default function App() {
         currentUser={currentUser}
         onOpenLogin={(role = 'student') => {
           setLoginModalRole(role);
+          setLoginModalView('login');
           setIsLoginModalOpen(true);
         }}
         onOpenProfile={() => setIsProfileModalOpen(true)}
@@ -470,6 +517,7 @@ export default function App() {
             setIsLoggedInAdmin(true);
           } else {
             setLoginModalRole('teacher');
+            setLoginModalView('login');
             setIsLoginModalOpen(true);
           }
         }}
@@ -496,19 +544,19 @@ export default function App() {
               hasMetWatchRequirement={hasMetWatchRequirement}
             />
 
-            {/* 6 Sections Rendering in requested pedagogical sequence */}
+            {/* 5 Sections Rendering in requested pedagogical sequence */}
             {activeSection === 1 && (
               <div className="space-y-6">
                 <SectionKnowledge
-                  cards={activeLesson.section2Knowledge.cards}
-                  objectives={activeLesson.objectives}
+                  cards={activeLesson.section2Knowledge?.cards || []}
+                  objectives={activeLesson.objectives || []}
                 />
               </div>
             )}
 
             {activeSection === 2 && (
               <SectionMaterials
-                materials={activeLesson.materials}
+                materials={activeLesson.materials || []}
                 lessonTitle={activeLesson.title}
                 materialsWatchSeconds={materialsWatchSeconds}
                 requiredWatchSeconds={requiredWatchDuration}
@@ -520,16 +568,16 @@ export default function App() {
 
             {activeSection === 3 && (
               <SectionSimulationsAndMindMap
-                simulations={activeLesson.section4Simulation.simulations}
-                interactiveSimulations={activeLesson.interactiveSimulations}
+                simulations={activeLesson.section4Simulation?.simulations || []}
+                interactiveSimulations={activeLesson.interactiveSimulations || []}
                 lessonTitle={activeLesson.title}
                 materialsWatchSeconds={materialsWatchSeconds}
                 requiredWatchSeconds={requiredWatchDuration}
                 hasMetWatchRequirement={hasMetWatchRequirement}
                 onAttemptCompleteLesson={handleToggleComplete}
                 isCompleted={progress.completedLessons.includes(activeLesson.id)}
-                mindMapData={activeLesson.section3MindMap}
-                mindMapImages={activeLesson.mindMapImages}
+                mindMapData={activeLesson.section3MindMap || { rootTitle: activeLesson.title, branches: [] }}
+                mindMapImages={activeLesson.mindMapImages || []}
               />
             )}
 
@@ -538,9 +586,9 @@ export default function App() {
                 lessonId={activeLesson.id}
                 lessonTitle={activeLesson.title}
                 grade={activeLesson.grade}
-                gameType={activeLesson.section5Games.gameType}
-                questions={activeLesson.section5Games.questions}
-                externalGames={activeLesson.externalGames}
+                gameType={activeLesson.section5Games?.gameType || 'quiz'}
+                questions={activeLesson.section5Games?.questions || []}
+                externalGames={activeLesson.externalGames || []}
               />
             )}
 
@@ -551,9 +599,9 @@ export default function App() {
                 topicName={
                   topics.find((t) => t.id === activeLesson.topicId)?.name || 'Tin học'
                 }
-                keyTakeaways={activeLesson.section6AIConfig.keyTakeaways}
-                starterPrompts={activeLesson.section6AIConfig.starterPrompts}
-                sampleDialogues={activeLesson.section6AIConfig.sampleDialogues}
+                keyTakeaways={activeLesson.section6AIConfig?.keyTakeaways || []}
+                starterPrompts={activeLesson.section6AIConfig?.starterPrompts || []}
+                sampleDialogues={activeLesson.section6AIConfig?.sampleDialogues || []}
                 objectives={activeLesson.objectives || []}
                 knowledgeCards={activeLesson.section2Knowledge?.cards || []}
                 onAttemptCompleteLesson={handleToggleComplete}
@@ -636,6 +684,7 @@ export default function App() {
                       <button
                         onClick={() => {
                           setLoginModalRole('student');
+                          setLoginModalView('login');
                           setIsLoginModalOpen(true);
                         }}
                         className="px-6 py-3 bg-white hover:bg-sky-50 text-blue-700 rounded-2xl font-black text-xs sm:text-sm shadow-xl transition transform hover:scale-105 flex items-center gap-2 cursor-pointer border-2 border-sky-300"
@@ -647,6 +696,7 @@ export default function App() {
                       <button
                         onClick={() => {
                           setLoginModalRole('student');
+                          setLoginModalView('register');
                           setIsLoginModalOpen(true);
                         }}
                         className="px-6 py-3 bg-gradient-to-r from-cyan-500 to-blue-600 hover:brightness-110 text-white rounded-2xl font-black text-xs sm:text-sm shadow-xl transition transform hover:scale-105 flex items-center gap-2 cursor-pointer border-2 border-white/40"
@@ -673,7 +723,7 @@ export default function App() {
 
             {/* Area 1: 3 Grade Selector Cards */}
             <div>
-              <div className="flex items-center justify-between mb-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                 <div>
                   <h2 className="text-xl font-black text-slate-800">
                     Chọn Khối Lớp Để Học
@@ -682,6 +732,22 @@ export default function App() {
                     Chương trình Tin học tiểu học Lớp 3, Lớp 4, Lớp 5 chuẩn SGK
                   </p>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedGrade('all');
+                    setSelectedTopicId('all');
+                  }}
+                  className={`px-4 py-2 rounded-2xl text-xs font-black transition-all cursor-pointer flex items-center gap-2 ${
+                    selectedGrade === 'all'
+                      ? 'bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-md ring-2 ring-sky-300'
+                      : 'bg-white text-slate-700 hover:bg-sky-50 border-2 border-slate-200'
+                  }`}
+                >
+                  <BookOpen className="w-4 h-4" />
+                  <span>Xem tất cả bài học ({publishedLessons.length} bài)</span>
+                </button>
               </div>
 
               <GradeSelector
@@ -698,7 +764,9 @@ export default function App() {
             <div className="bg-white p-5 rounded-3xl border-2 border-slate-100 shadow-sm space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-black text-slate-500 uppercase tracking-wider">
-                  CÁC CHỦ ĐỀ MÔN TIN HỌC LỚP {selectedGrade}:
+                  {selectedGrade === 'all'
+                    ? 'CÁC CHỦ ĐỀ MÔN TIN HỌC LỚP 3 – 4 – 5:'
+                    : `CÁC CHỦ ĐỀ MÔN TIN HỌC LỚP ${selectedGrade}:`}
                 </span>
                 <span className="text-xs font-bold text-blue-600">
                   {displayedLessons.length} bài học
@@ -729,7 +797,9 @@ export default function App() {
                       }`}
                     >
                       <span>{top.icon}</span>
-                      <span>{top.name}</span>
+                      <span>
+                        {selectedGrade === 'all' ? `Lớp ${top.grade} • ${top.name}` : top.name}
+                      </span>
                     </button>
                   );
                 })}
@@ -738,9 +808,13 @@ export default function App() {
 
             {/* Area 3: Lessons Grid */}
             <div>
-              <div className="flex items-center justify-between mb-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                 <h3 className="text-xl font-black text-slate-800 flex items-center gap-2">
-                  <span>DANH SÁCH BÀI HỌC LỚP {selectedGrade}</span>
+                  <span>
+                    {selectedGrade === 'all'
+                      ? 'TẤT CẢ BÀI HỌC TRỰC TUYẾN (LỚP 3 – 4 – 5)'
+                      : `DANH SÁCH BÀI HỌC LỚP ${selectedGrade}`}
+                  </span>
                   <span className="text-xs font-black bg-amber-100 text-amber-800 px-2.5 py-0.5 rounded-full">
                     {displayedLessons.length} bài
                   </span>
@@ -803,6 +877,7 @@ export default function App() {
         onClose={() => setIsLoginModalOpen(false)}
         onLoginSuccess={handleLoginSuccess}
         initialRoleTab={loginModalRole}
+        initialViewMode={loginModalView}
       />
 
       {/* User Profile Modal */}
@@ -813,6 +888,7 @@ export default function App() {
         onLogout={handleLogout}
         onSwitchAccount={() => {
           setIsProfileModalOpen(false);
+          setLoginModalView('login');
           setIsLoginModalOpen(true);
         }}
         completedCount={progress.completedLessons.length}
@@ -823,7 +899,11 @@ export default function App() {
         isOpen={showStarShowerModal}
         onClose={() => setShowStarShowerModal(false)}
         lessonTitle={completedCelebrationInfo?.title || activeLesson?.title || 'Bài học'}
-        grade={completedCelebrationInfo?.grade || activeLesson?.grade || selectedGrade}
+        grade={
+          completedCelebrationInfo?.grade ||
+          activeLesson?.grade ||
+          (selectedGrade === 'all' ? 3 : selectedGrade)
+        }
         studentName={currentUser?.fullName || 'Em học sinh'}
         totalStars={currentUser?.stars || (progress.completedLessons.length * 3)}
         onNextLesson={
@@ -838,11 +918,15 @@ export default function App() {
       {/* Footer / Bottom Navigation Menu Bar for multi-device compatibility */}
       <BottomNavigation
         selectedGrade={selectedGrade}
-        onSelectGrade={setSelectedGrade}
+        onSelectGrade={(g) => {
+          setSelectedGrade(g);
+          setSelectedTopicId('all');
+        }}
         currentUser={currentUser}
         onGoHome={handleBackToHome}
         onOpenLogin={() => {
           setLoginModalRole('student');
+          setLoginModalView('login');
           setIsLoginModalOpen(true);
         }}
         onOpenProfile={() => setIsProfileModalOpen(true)}
@@ -851,6 +935,7 @@ export default function App() {
             setIsLoggedInAdmin(true);
           } else {
             setLoginModalRole('teacher');
+            setLoginModalView('login');
             setIsLoginModalOpen(true);
           }
         }}

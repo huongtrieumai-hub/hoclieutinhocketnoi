@@ -326,7 +326,8 @@ export const StudentAccountsManager: React.FC<Props> = ({ currentUser }) => {
         grade: newGrade,
         schoolClass: newClass,
       },
-      true // auto activate by teacher
+      true, // auto activate by teacher
+      true  // isAdminCreating: preserve Admin session
     );
 
     if (res.success) {

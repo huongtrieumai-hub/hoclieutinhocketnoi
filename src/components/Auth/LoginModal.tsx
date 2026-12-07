@@ -29,6 +29,7 @@ interface Props {
   onClose: () => void;
   onLoginSuccess: (user: UserAccount) => void;
   initialRoleTab?: 'student' | 'teacher';
+  initialViewMode?: 'login' | 'register';
 }
 
 export const LoginModal: React.FC<Props> = ({
@@ -36,8 +37,9 @@ export const LoginModal: React.FC<Props> = ({
   onClose,
   onLoginSuccess,
   initialRoleTab = 'student',
+  initialViewMode = 'login',
 }) => {
-  const [viewMode, setViewMode] = useState<'login' | 'register' | 'forgot'>('login');
+  const [viewMode, setViewMode] = useState<'login' | 'register' | 'forgot'>(initialViewMode);
   const [roleTab, setRoleTab] = useState<'student' | 'teacher'>(initialRoleTab);
 
   // Login inputs
@@ -66,6 +68,16 @@ export const LoginModal: React.FC<Props> = ({
 
   // Google login loading
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
+
+  // Sync modal mode and clear stale feedback when opened
+  useEffect(() => {
+    if (isOpen) {
+      setRoleTab(initialRoleTab);
+      setViewMode(initialViewMode);
+      setErrorMessage(null);
+      setSuccessMessage(null);
+    }
+  }, [isOpen, initialRoleTab, initialViewMode]);
 
   // Rate limit countdown effect
   useEffect(() => {
@@ -151,37 +163,41 @@ export const LoginModal: React.FC<Props> = ({
 
     setIsLoading(true);
     try {
+      const normalizedGrade = (Number(regGrade) || 3) as GradeLevel;
       let res;
       if (isEmail) {
-        // Firebase Authentication email registration
         res = await AuthService.registerWithEmail({
           email: cleanUser,
           password: regPassword.trim(),
           fullName: regFullName.trim(),
-          grade: regGrade,
+          grade: normalizedGrade,
           avatar: regAvatar,
         });
       } else {
-        res = await AuthService.register({
-          fullName: regFullName.trim(),
-          username: cleanUser,
-          password: regPassword.trim(),
-          grade: regGrade,
-          schoolClass: `Lớp ${regGrade}`,
-          avatar: regAvatar,
-        });
+        res = await AuthService.register(
+          {
+            fullName: regFullName.trim(),
+            username: cleanUser,
+            password: regPassword.trim(),
+            grade: normalizedGrade,
+            schoolClass: `Lớp ${normalizedGrade}`,
+            avatar: regAvatar,
+          },
+          true,
+          false
+        );
       }
 
       if (res.success && res.user) {
         confetti({ particleCount: 100, spread: 90, origin: { y: 0.5 } });
-        setSuccessMessage('Chúc mừng! Em đã tạo tài khoản thành công.');
-        // Auto-switch to login mode with prefilled credentials
+        setSuccessMessage('Chúc mừng! Em đã tạo tài khoản thành công. Đang mở bài học trực tuyến...');
         setUsername(res.user.email || res.user.username);
         setPassword(regPassword);
+        const registeredUser = res.user;
         setTimeout(() => {
-          onLoginSuccess(res.user!);
+          onLoginSuccess(registeredUser);
           onClose();
-        }, 1500);
+        }, 700);
       } else {
         setErrorMessage(res.message || 'Đăng ký không thành công.');
       }

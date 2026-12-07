@@ -6,11 +6,24 @@ import {
   setDoc,
   deleteDoc,
   onSnapshot,
+  query,
+  limit,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
-import { Lesson, Topic, StudentScoreRecord, UserProgress, StudySessionRecord, SchoolClass, UserAccount, BannerConfig } from '../types';
+import { db, auth, handleFirestoreError, OperationType, FirestoreErrorInfo } from '../firebase';
+import {
+  Lesson,
+  Topic,
+  StudentScoreRecord,
+  UserProgress,
+  StudySessionRecord,
+  SchoolClass,
+  UserAccount,
+  BannerConfig,
+  GradeLevel,
+} from '../types';
 import { INITIAL_LESSONS, INITIAL_TOPICS } from '../data/mockData';
 import { INITIAL_STUDY_SESSIONS } from '../data/mockStudySessions';
+import { formatSentenceBreaks } from '../utils/textFormatter';
 
 export const DEFAULT_CLASSES: SchoolClass[] = [
   { id: 'class_3a', name: '3A', grade: 3, teacherName: 'Cô Triệu Mai Hường', createdAt: '2026-09-01' },
@@ -36,6 +49,31 @@ const COLLECTIONS = {
 };
 
 /**
+ * Structured non-throwing error logger for real-time onSnapshot listeners
+ * so a transient network or permission issue never kills React rendering.
+ */
+function logFirestoreListenerError(error: unknown, operationType: OperationType, path: string | null): void {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid || null,
+      email: auth.currentUser?.email || null,
+      emailVerified: auth.currentUser?.emailVerified || null,
+      isAnonymous: auth.currentUser?.isAnonymous || null,
+      tenantId: auth.currentUser?.tenantId || null,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Listener Error: ', JSON.stringify(errInfo));
+}
+
+/**
  * Recursively remove undefined fields so Firestore setDoc never throws
  * "Unsupported field value: undefined" error.
  */
@@ -47,8 +85,8 @@ export function removeUndefinedFields<T>(obj: T): T {
     return obj.map((item) => removeUndefinedFields(item)) as unknown as T;
   }
   if (typeof obj === 'object') {
-    const cleaned: any = {};
-    for (const [key, value] of Object.entries(obj as any)) {
+    const cleaned: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
       if (value !== undefined) {
         cleaned[key] = removeUndefinedFields(value);
       }
@@ -58,60 +96,160 @@ export function removeUndefinedFields<T>(obj: T): T {
   return obj;
 }
 
+/**
+ * Normalize a Lesson document coming from Firestore so all nested sections,
+ * numeric grades/orders, sentence breaks, and defaults are guaranteed safe.
+ */
+export function normalizeLesson(raw: Partial<Lesson> & { id?: string }, docId?: string): Lesson {
+  const id = raw.id || docId || `lesson_${Date.now()}`;
+  const rawGrade = Number(raw.grade);
+  const grade: GradeLevel = rawGrade === 4 ? 4 : rawGrade === 5 ? 5 : 3;
+  const order = Number.isFinite(Number(raw.order)) ? Number(raw.order) : 1;
+
+  const knowledgeCards = Array.isArray(raw.section2Knowledge?.cards)
+    ? raw.section2Knowledge!.cards.map((c) => ({
+        ...c,
+        summary: formatSentenceBreaks(c.summary || c.details || ''),
+        details: formatSentenceBreaks(c.details || c.summary || ''),
+      }))
+    : [];
+
+  const externalGames = Array.isArray(raw.externalGames)
+    ? raw.externalGames.map((g) => ({
+        ...g,
+        instructions: g.instructions?.toLowerCase().includes('nối hình ảnh với đáp án đúng')
+          ? ''
+          : g.instructions,
+      }))
+    : [];
+
+  return {
+    id,
+    grade,
+    topicId: raw.topicId || `top-${grade}-a`,
+    title: raw.title || 'Bài học Tin học',
+    order,
+    period: raw.period,
+    description: raw.description || '',
+    objectives: Array.isArray(raw.objectives) ? raw.objectives : [],
+    coverImage: raw.coverImage,
+    isDemo: raw.isDemo,
+    isPublished: raw.isPublished !== false,
+    status: raw.status || (raw.isPublished === false ? 'draft' : 'published'),
+    requiredWatchSeconds: Number(raw.requiredWatchSeconds) || 180,
+    materials: Array.isArray(raw.materials) ? raw.materials : [],
+    mindMapImages: Array.isArray(raw.mindMapImages) ? raw.mindMapImages : [],
+    interactiveSimulations: Array.isArray(raw.interactiveSimulations) ? raw.interactiveSimulations : [],
+    externalGames,
+    section1WarmUp: raw.section1WarmUp || {
+      storyOrQuestion: '',
+      mediaType: 'image',
+    },
+    section2Knowledge: {
+      cards: knowledgeCards,
+    },
+    section3MindMap: raw.section3MindMap || {
+      rootTitle: raw.title || 'Sơ đồ tư duy',
+      branches: [],
+    },
+    section4Simulation: {
+      simulations: Array.isArray(raw.section4Simulation?.simulations)
+        ? raw.section4Simulation!.simulations
+        : [],
+    },
+    section5Games: {
+      gameType: raw.section5Games?.gameType || 'quiz',
+      questions: Array.isArray(raw.section5Games?.questions)
+        ? raw.section5Games!.questions
+        : [],
+    },
+    section6AIConfig: {
+      enabled: raw.section6AIConfig?.enabled ?? true,
+      difficulty: raw.section6AIConfig?.difficulty || 'medium',
+      keyTakeaways: Array.isArray(raw.section6AIConfig?.keyTakeaways)
+        ? raw.section6AIConfig!.keyTakeaways
+        : [],
+      starterPrompts: Array.isArray(raw.section6AIConfig?.starterPrompts)
+        ? raw.section6AIConfig!.starterPrompts
+        : [],
+      sampleDialogues: Array.isArray(raw.section6AIConfig?.sampleDialogues)
+        ? raw.section6AIConfig!.sampleDialogues
+        : [],
+    },
+  };
+}
+
 export const FirestoreService = {
-  // Check if database is empty and seed initial curriculum data
+  // Check if database is empty and seed initial curriculum data (Admin only)
   async seedInitialDataIfNeeded(): Promise<void> {
+    if (!auth.currentUser) return;
     try {
-      const lessonsRef = collection(db, COLLECTIONS.LESSONS);
-      const snapshot = await getDocs(lessonsRef);
-      if (snapshot.empty) {
+      const lessonsSnap = await getDocs(query(collection(db, COLLECTIONS.LESSONS), limit(1)));
+      if (lessonsSnap.empty) {
         console.log('[Firestore] Empty lessons collection detected. Seeding initial curriculum data...');
 
-        // 1. Seed Topics
         for (const topic of INITIAL_TOPICS) {
-          await setDoc(doc(db, COLLECTIONS.TOPICS, topic.id), topic);
+          await setDoc(doc(db, COLLECTIONS.TOPICS, topic.id), removeUndefinedFields(topic));
         }
 
-        // 2. Seed Lessons
         for (const lesson of INITIAL_LESSONS) {
-          await setDoc(doc(db, COLLECTIONS.LESSONS, lesson.id), lesson);
+          await setDoc(doc(db, COLLECTIONS.LESSONS, lesson.id), removeUndefinedFields(lesson));
         }
 
-        // 3. Seed initial Study Sessions sample
         for (const session of INITIAL_STUDY_SESSIONS.slice(0, 10)) {
-          await setDoc(doc(db, COLLECTIONS.STUDY_SESSIONS, session.id), session);
+          await setDoc(doc(db, COLLECTIONS.STUDY_SESSIONS, session.id), removeUndefinedFields(session));
         }
 
-        // 4. Seed Classes
         for (const cls of DEFAULT_CLASSES) {
-          await setDoc(doc(db, COLLECTIONS.CLASSES, cls.id), cls);
+          await setDoc(doc(db, COLLECTIONS.CLASSES, cls.id), removeUndefinedFields(cls));
         }
 
         console.log('[Firestore] Successfully seeded initial curriculum, topics, and classes.');
-      } else {
-        // Check if classes need to be seeded even if lessons already exist
-        const classesRef = collection(db, COLLECTIONS.CLASSES);
-        const classesSnap = await getDocs(classesRef);
-        if (classesSnap.empty) {
-          for (const cls of DEFAULT_CLASSES) {
-            await setDoc(doc(db, COLLECTIONS.CLASSES, cls.id), cls);
-          }
-        }
       }
     } catch (e) {
-      console.warn('[Firestore] Seed check skipped or failed:', e);
+      // Non-admin users will safely skip seeding without surfacing errors
+      console.warn('[Firestore] Seed check skipped:', (e as Error)?.message || e);
     }
+  },
+
+  // Sync a batch of lessons & topics directly to Firestore (Admin/Teacher action)
+  async syncLessonsToCloud(
+    lessons: Lesson[],
+    topics?: Topic[]
+  ): Promise<{ syncedLessons: number; syncedTopics: number }> {
+    let syncedLessons = 0;
+    let syncedTopics = 0;
+
+    if (topics && topics.length > 0) {
+      for (const topic of topics) {
+        const sanitizedTopic = removeUndefinedFields({
+          ...topic,
+          grade: (Number(topic.grade) || 3) as GradeLevel,
+        });
+        await setDoc(doc(db, COLLECTIONS.TOPICS, topic.id), sanitizedTopic, { merge: true });
+        syncedTopics++;
+      }
+    }
+
+    for (const lesson of lessons) {
+      const normalized = normalizeLesson(lesson, lesson.id);
+      const sanitizedLesson = removeUndefinedFields(normalized);
+      await setDoc(doc(db, COLLECTIONS.LESSONS, normalized.id), sanitizedLesson, { merge: true });
+      syncedLessons++;
+    }
+
+    return { syncedLessons, syncedTopics };
   },
 
   // --- LESSONS ---
   async getLessons(): Promise<Lesson[]> {
     const path = COLLECTIONS.LESSONS;
     try {
-      const snap = await getDocs(collection(db, path));
+      const snap = await getDocs(query(collection(db, path), limit(500)));
       if (snap.empty) {
         return [];
       }
-      return snap.docs.map((d) => d.data() as Lesson);
+      return snap.docs.map((d) => normalizeLesson(d.data() as Partial<Lesson>, d.id));
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
     }
@@ -119,15 +257,16 @@ export const FirestoreService = {
 
   subscribeLessons(onUpdate: (lessons: Lesson[]) => void, onError?: (err: Error) => void): () => void {
     const path = COLLECTIONS.LESSONS;
+    const q = query(collection(db, path), limit(500));
     return onSnapshot(
-      collection(db, path),
+      q,
       (snap) => {
-        const list = snap.docs.map((d) => d.data() as Lesson);
+        const list = snap.docs.map((d) => normalizeLesson(d.data() as Partial<Lesson>, d.id));
         onUpdate(list);
       },
       (error) => {
+        logFirestoreListenerError(error, OperationType.LIST, path);
         if (onError) onError(error as Error);
-        handleFirestoreError(error, OperationType.LIST, path);
       }
     );
   },
@@ -135,9 +274,10 @@ export const FirestoreService = {
   async saveLesson(lesson: Lesson): Promise<void> {
     const path = `${COLLECTIONS.LESSONS}/${lesson.id}`;
     try {
-      const sanitized = removeUndefinedFields(lesson);
-      await setDoc(doc(db, COLLECTIONS.LESSONS, lesson.id), sanitized);
-      console.log('[Firestore] Lesson saved and synced successfully:', lesson.id, lesson.title);
+      const normalized = normalizeLesson(lesson, lesson.id);
+      const sanitized = removeUndefinedFields(normalized);
+      await setDoc(doc(db, COLLECTIONS.LESSONS, normalized.id), sanitized);
+      console.log('[Firestore] Lesson saved and synced successfully:', normalized.id, normalized.title);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -157,7 +297,7 @@ export const FirestoreService = {
     const path = COLLECTIONS.TOPICS;
     try {
       for (const topic of INITIAL_TOPICS) {
-        await setDoc(doc(db, COLLECTIONS.TOPICS, topic.id), topic);
+        await setDoc(doc(db, COLLECTIONS.TOPICS, topic.id), removeUndefinedFields(topic));
       }
       console.log('[Firestore] Standardized and synced all 18 topics to Firestore.');
     } catch (error) {
@@ -168,61 +308,59 @@ export const FirestoreService = {
   async getTopics(): Promise<Topic[]> {
     const path = COLLECTIONS.TOPICS;
     try {
-      const snap = await getDocs(collection(db, path));
+      const snap = await getDocs(query(collection(db, path), limit(200)));
       if (snap.empty) {
         return INITIAL_TOPICS;
       }
-      return snap.docs.map((d) => d.data() as Topic);
+      return snap.docs.map((d) => {
+        const t = d.data() as Topic;
+        return { ...t, id: t.id || d.id, grade: (Number(t.grade) || 3) as GradeLevel };
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
     }
   },
 
-  subscribeTopics(onUpdate: (topics: Topic[]) => void): () => void {
+  subscribeTopics(onUpdate: (topics: Topic[]) => void, onError?: (err: Error) => void): () => void {
     const path = COLLECTIONS.TOPICS;
+    const q = query(collection(db, path), limit(200));
     return onSnapshot(
-      collection(db, path),
+      q,
       (snap) => {
-        const list = snap.docs.map((d) => d.data() as Topic);
+        const list = snap.docs.map((d) => {
+          const t = d.data() as Topic;
+          return { ...t, id: t.id || d.id, grade: (Number(t.grade) || 3) as GradeLevel };
+        });
 
-        // Normalize topics ensuring all 18 standard topics exist with official SGK names
+        // Pure in-memory normalization (never writes inside onSnapshot!)
         const mergedMap = new Map<string, Topic>();
         INITIAL_TOPICS.forEach((init) => mergedMap.set(init.id, { ...init }));
 
         list.forEach((t) => {
           const init = mergedMap.get(t.id);
-          let cleanName = t.name;
+          let cleanName = t.name || init?.name || 'Chủ đề';
 
-          // If legacy letter naming is detected e.g. "Chủ đề A:", "Chủ đề B:" or truncated text
-          if (/Chủ đề [A-F]/i.test(cleanName) || (cleanName.includes('tìm kiếm thông tin') && !cleanName.includes('và trao đổi'))) {
+          if (
+            /Chủ đề [A-F]/i.test(cleanName) ||
+            (cleanName.includes('tìm kiếm thông tin') && !cleanName.includes('và trao đổi'))
+          ) {
             if (init) {
               cleanName = init.name;
-              // Clean up in Firestore in background
-              setDoc(doc(db, COLLECTIONS.TOPICS, t.id), { ...t, name: cleanName }).catch(console.warn);
             }
           }
 
           if (init) {
             mergedMap.set(t.id, { ...init, ...t, name: cleanName });
           } else {
-            mergedMap.set(t.id, t);
+            mergedMap.set(t.id, { ...t, name: cleanName });
           }
         });
 
-        // If Firestore had missing standard topics (e.g. only 4 topics existed), write missing ones
-        if (list.length < INITIAL_TOPICS.length) {
-          INITIAL_TOPICS.forEach((init) => {
-            if (!list.some((d) => d.id === init.id)) {
-              setDoc(doc(db, COLLECTIONS.TOPICS, init.id), init).catch(console.warn);
-            }
-          });
-        }
-
-        const result = Array.from(mergedMap.values());
-        onUpdate(result);
+        onUpdate(Array.from(mergedMap.values()));
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
+        logFirestoreListenerError(error, OperationType.LIST, path);
+        if (onError) onError(error as Error);
       }
     );
   },
@@ -230,7 +368,10 @@ export const FirestoreService = {
   async saveTopic(topic: Topic): Promise<void> {
     const path = `${COLLECTIONS.TOPICS}/${topic.id}`;
     try {
-      const sanitized = removeUndefinedFields(topic);
+      const sanitized = removeUndefinedFields({
+        ...topic,
+        grade: (Number(topic.grade) || 3) as GradeLevel,
+      });
       await setDoc(doc(db, COLLECTIONS.TOPICS, topic.id), sanitized);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
@@ -248,16 +389,18 @@ export const FirestoreService = {
     }
   },
 
-  subscribeStudySessions(onUpdate: (sessions: StudySessionRecord[]) => void): () => void {
+  subscribeStudySessions(onUpdate: (sessions: StudySessionRecord[]) => void, onError?: (err: Error) => void): () => void {
     const path = COLLECTIONS.STUDY_SESSIONS;
+    const q = query(collection(db, path), limit(500));
     return onSnapshot(
-      collection(db, path),
+      q,
       (snap) => {
         const list = snap.docs.map((d) => d.data() as StudySessionRecord);
         onUpdate(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
+        logFirestoreListenerError(error, OperationType.LIST, path);
+        if (onError) onError(error as Error);
       }
     );
   },
@@ -266,22 +409,24 @@ export const FirestoreService = {
   async saveScore(record: StudentScoreRecord): Promise<void> {
     const path = `${COLLECTIONS.SCORES}/${record.id}`;
     try {
-      await setDoc(doc(db, COLLECTIONS.SCORES, record.id), record);
+      await setDoc(doc(db, COLLECTIONS.SCORES, record.id), removeUndefinedFields(record));
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
   },
 
-  subscribeScores(onUpdate: (scores: StudentScoreRecord[]) => void): () => void {
+  subscribeScores(onUpdate: (scores: StudentScoreRecord[]) => void, onError?: (err: Error) => void): () => void {
     const path = COLLECTIONS.SCORES;
+    const q = query(collection(db, path), limit(500));
     return onSnapshot(
-      collection(db, path),
+      q,
       (snap) => {
         const list = snap.docs.map((d) => d.data() as StudentScoreRecord);
         onUpdate(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
+        logFirestoreListenerError(error, OperationType.LIST, path);
+        if (onError) onError(error as Error);
       }
     );
   },
@@ -292,18 +437,49 @@ export const FirestoreService = {
     try {
       const snap = await getDoc(doc(db, COLLECTIONS.PROGRESS, userId));
       if (snap.exists()) {
-        return snap.data() as UserProgress;
+        const data = snap.data() as Partial<UserProgress>;
+        return {
+          completedLessons: Array.isArray(data.completedLessons) ? data.completedLessons : [],
+          quizScores: data.quizScores || {},
+          starsEarned: Number(data.starsEarned) || 0,
+        };
       }
       return null;
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
+      logFirestoreListenerError(error, OperationType.GET, path);
+      return null;
     }
+  },
+
+  subscribeUserProgress(
+    userId: string,
+    onUpdate: (progress: UserProgress) => void,
+    onError?: (err: Error) => void
+  ): () => void {
+    const path = `${COLLECTIONS.PROGRESS}/${userId}`;
+    return onSnapshot(
+      doc(db, COLLECTIONS.PROGRESS, userId),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as Partial<UserProgress>;
+          onUpdate({
+            completedLessons: Array.isArray(data.completedLessons) ? data.completedLessons : [],
+            quizScores: data.quizScores || {},
+            starsEarned: Number(data.starsEarned) || 0,
+          });
+        }
+      },
+      (error) => {
+        logFirestoreListenerError(error, OperationType.GET, path);
+        if (onError) onError(error as Error);
+      }
+    );
   },
 
   async saveUserProgress(userId: string, progress: UserProgress): Promise<void> {
     const path = `${COLLECTIONS.PROGRESS}/${userId}`;
     try {
-      await setDoc(doc(db, COLLECTIONS.PROGRESS, userId), progress);
+      await setDoc(doc(db, COLLECTIONS.PROGRESS, userId), removeUndefinedFields(progress));
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -313,30 +489,29 @@ export const FirestoreService = {
   async getClasses(): Promise<SchoolClass[]> {
     const path = COLLECTIONS.CLASSES;
     try {
-      const snap = await getDocs(collection(db, path));
+      const snap = await getDocs(query(collection(db, path), limit(200)));
       if (snap.empty) {
         return DEFAULT_CLASSES;
       }
       return snap.docs.map((d) => d.data() as SchoolClass);
     } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, path);
+      logFirestoreListenerError(error, OperationType.LIST, path);
+      return DEFAULT_CLASSES;
     }
   },
 
-  subscribeClasses(onUpdate: (classes: SchoolClass[]) => void): () => void {
+  subscribeClasses(onUpdate: (classes: SchoolClass[]) => void, onError?: (err: Error) => void): () => void {
     const path = COLLECTIONS.CLASSES;
+    const q = query(collection(db, path), limit(200));
     return onSnapshot(
-      collection(db, path),
+      q,
       (snap) => {
         const list = snap.docs.map((d) => d.data() as SchoolClass);
-        if (list.length > 0) {
-          onUpdate(list);
-        } else {
-          onUpdate(DEFAULT_CLASSES);
-        }
+        onUpdate(list.length > 0 ? list : DEFAULT_CLASSES);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
+        logFirestoreListenerError(error, OperationType.LIST, path);
+        if (onError) onError(error as Error);
       }
     );
   },
@@ -344,7 +519,7 @@ export const FirestoreService = {
   async saveClass(schoolClass: SchoolClass): Promise<void> {
     const path = `${COLLECTIONS.CLASSES}/${schoolClass.id}`;
     try {
-      await setDoc(doc(db, COLLECTIONS.CLASSES, schoolClass.id), schoolClass);
+      await setDoc(doc(db, COLLECTIONS.CLASSES, schoolClass.id), removeUndefinedFields(schoolClass));
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -363,23 +538,25 @@ export const FirestoreService = {
   async getUsers(): Promise<UserAccount[]> {
     const path = COLLECTIONS.USERS;
     try {
-      const snap = await getDocs(collection(db, path));
+      const snap = await getDocs(query(collection(db, path), limit(500)));
       return snap.docs.map((d) => d.data() as UserAccount);
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
     }
   },
 
-  subscribeUsers(onUpdate: (users: UserAccount[]) => void): () => void {
+  subscribeUsers(onUpdate: (users: UserAccount[]) => void, onError?: (err: Error) => void): () => void {
     const path = COLLECTIONS.USERS;
+    const q = query(collection(db, path), limit(500));
     return onSnapshot(
-      collection(db, path),
+      q,
       (snap) => {
         const list = snap.docs.map((d) => d.data() as UserAccount);
         onUpdate(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
+        logFirestoreListenerError(error, OperationType.LIST, path);
+        if (onError) onError(error as Error);
       }
     );
   },
@@ -387,7 +564,7 @@ export const FirestoreService = {
   async saveUser(user: UserAccount): Promise<void> {
     const path = `${COLLECTIONS.USERS}/${user.id}`;
     try {
-      await setDoc(doc(db, COLLECTIONS.USERS, user.id), user);
+      await setDoc(doc(db, COLLECTIONS.USERS, user.id), removeUndefinedFields(user), { merge: true });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -412,20 +589,21 @@ export const FirestoreService = {
       }
       return null;
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
+      logFirestoreListenerError(error, OperationType.GET, path);
+      return null;
     }
   },
 
   async saveBannerConfig(config: BannerConfig): Promise<void> {
     const path = `${COLLECTIONS.SETTINGS}/bannerConfig`;
     try {
-      await setDoc(doc(db, COLLECTIONS.SETTINGS, 'bannerConfig'), config);
+      await setDoc(doc(db, COLLECTIONS.SETTINGS, 'bannerConfig'), removeUndefinedFields(config));
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
   },
 
-  subscribeBannerConfig(onUpdate: (config: BannerConfig) => void): () => void {
+  subscribeBannerConfig(onUpdate: (config: BannerConfig) => void, onError?: (err: Error) => void): () => void {
     const path = `${COLLECTIONS.SETTINGS}/bannerConfig`;
     return onSnapshot(
       doc(db, COLLECTIONS.SETTINGS, 'bannerConfig'),
@@ -435,7 +613,8 @@ export const FirestoreService = {
         }
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, path);
+        logFirestoreListenerError(error, OperationType.GET, path);
+        if (onError) onError(error as Error);
       }
     );
   },

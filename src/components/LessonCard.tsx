@@ -83,7 +83,7 @@ export const LessonCard: React.FC<Props> = ({
               🎮 Mô phỏng
             </span>
             <span className="flex items-center gap-1 bg-amber-50 text-amber-900 px-2.5 py-1 rounded-lg border border-amber-100">
-              🎯 {lesson.section5Games.questions.length} câu đố
+              🎯 {lesson.section5Games?.questions?.length ?? 0} câu đố
             </span>
             <span className="flex items-center gap-1 bg-indigo-50 text-indigo-700 px-2.5 py-1 rounded-lg border border-indigo-100">
               🤖 Robot AI

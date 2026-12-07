@@ -14,8 +14,8 @@ import {
 } from 'lucide-react';
 
 interface Props {
-  selectedGrade: GradeLevel;
-  onSelectGrade: (grade: GradeLevel) => void;
+  selectedGrade: GradeLevel | 'all';
+  onSelectGrade: (grade: GradeLevel | 'all') => void;
   currentUser: UserAccount | null;
   onGoHome: () => void;
   onOpenLogin: () => void;
@@ -57,8 +57,22 @@ export const BottomNavigation: React.FC<Props> = ({
           </span>
         </button>
 
-        {/* 2. THẺ MENU: ĐỔI KHỐI LỚP (3, 4, 5) */}
+        {/* 2. THẺ MENU: ĐỔI KHỐI LỚP (Tất cả, 3, 4, 5) */}
         <div className="flex items-center bg-slate-100 p-1 rounded-2xl border border-slate-200 shadow-inner shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              onSelectGrade('all');
+              onGoHome();
+            }}
+            className={`px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl text-[11px] sm:text-xs font-black transition cursor-pointer flex items-center gap-1 ${
+              selectedGrade === 'all'
+                ? 'bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-md scale-105'
+                : 'text-slate-700 hover:bg-slate-200/80'
+            }`}
+          >
+            <span>Tất cả</span>
+          </button>
           {([3, 4, 5] as GradeLevel[]).map((g) => (
             <button
               key={g}
@@ -82,7 +96,7 @@ export const BottomNavigation: React.FC<Props> = ({
         {activeLesson && onSelectSection ? (
           <button
             type="button"
-            onClick={() => onSelectSection(6)} // Section 6 is AI Assistant
+            onClick={() => onSelectSection(5)}
             className="flex flex-col items-center justify-center p-1.5 sm:px-4 sm:py-2 rounded-2xl bg-sky-50 hover:bg-sky-100 text-blue-700 border-2 border-sky-300 transition cursor-pointer shrink-0 shadow-2xs hover:scale-105"
           >
             <div className="relative p-1">

@@ -213,9 +213,12 @@ export const AuthService = {
 
   // Save sanitized account to Firestore and local (Never saves plaintext password)
   async saveAccountToFirestore(user: UserAccount): Promise<void> {
-    const { password: _p, ...sanitized } = user;
+    const { password: _p, ...raw } = user;
+    const sanitized = Object.fromEntries(
+      Object.entries(raw).filter(([, v]) => v !== undefined)
+    ) as unknown as UserAccount;
     try {
-      await setDoc(doc(db, 'users', sanitized.id), sanitized);
+      await setDoc(doc(db, 'users', sanitized.id), sanitized, { merge: true });
     } catch (e) {
       console.warn('[Firestore] Could not write user to Firestore:', e);
     }
@@ -237,19 +240,16 @@ export const AuthService = {
     }
   },
 
-  // Fetch all accounts from Firestore with fallback to local
+  // Fetch all accounts from Firestore with fallback to local (Admin/Teacher use)
   async fetchAllAccounts(): Promise<UserAccount[]> {
     try {
       const snap = await getDocs(collection(db, 'users'));
       if (!snap.empty) {
         const firestoreUsers = snap.docs.map((d) => d.data() as UserAccount);
-        // Combine with default demo accounts if not already present
         const combined = [...firestoreUsers];
         for (const demo of DEMO_ACCOUNTS) {
           if (!combined.some((u) => u.username && u.username.toLowerCase() === demo.username.toLowerCase())) {
             combined.push(demo);
-            // Sync missing demo to Firestore
-            setDoc(doc(db, 'users', demo.id), demo).catch(console.error);
           }
         }
         if (typeof localStorage !== 'undefined') {
@@ -270,19 +270,18 @@ export const AuthService = {
     passwordInput: string
   ): Promise<{ success: boolean; user?: UserAccount; message?: string }> {
     try {
-      const cleanEmail = emailInput.trim();
+      const cleanEmail = emailInput.trim().toLowerCase();
       const cred = await signInWithEmailAndPassword(auth, cleanEmail, passwordInput);
       const fbUser = cred.user;
 
-      // Extract Custom Claims with forced token refresh
-      const tokenResult = await getIdTokenResult(fbUser, true);
-      // Recognized system admin emails
+      // Extract Custom Claims
+      const tokenResult = await getIdTokenResult(fbUser, false);
       const SYSTEM_ADMIN_EMAILS = [
         'maihuong2531990@gmail.com',
         'huong.trieumai@gmail.com',
         'admin@hoclieu.edu.vn',
       ];
-      const isSystemAdminEmail = SYSTEM_ADMIN_EMAILS.includes(cleanEmail.toLowerCase());
+      const isSystemAdminEmail = SYSTEM_ADMIN_EMAILS.includes(cleanEmail);
       const hasAdminClaim = Boolean(
         tokenResult.claims.admin === true ||
         tokenResult.claims.role === 'admin'
@@ -290,19 +289,53 @@ export const AuthService = {
       const isAdmin = Boolean(hasAdminClaim || isSystemAdminEmail);
 
       const userRef = doc(db, 'users', fbUser.uid);
-      const snap = await getDoc(userRef);
+      let snapExists = false;
+      let existingData: UserAccount | null = null;
+      try {
+        const snap = await getDoc(userRef);
+        if (snap.exists()) {
+          snapExists = true;
+          existingData = snap.data() as UserAccount;
+        }
+      } catch (e) {
+        console.warn('[Firestore] Profile fetch notice during signInWithEmail:', e);
+      }
+
+      if (existingData?.status === 'locked') {
+        await fbSignOut(auth).catch(() => {});
+        return {
+          success: false,
+          message: 'Tài khoản của em hiện đang bị tạm khóa. Vui lòng liên hệ Thầy/Cô quản trị để mở lại nhé!',
+        };
+      }
+
+      if (existingData?.status === 'pending') {
+        await fbSignOut(auth).catch(() => {});
+        return {
+          success: false,
+          message: 'Tài khoản của em đang chờ Thầy/Cô giáo quản trị duyệt kích hoạt. Em hãy nhờ Thầy/Cô kiểm tra nhé!',
+        };
+      }
 
       let userAccount: UserAccount;
-      if (snap.exists()) {
-        userAccount = snap.data() as UserAccount;
+      if (snapExists && existingData) {
+        userAccount = {
+          ...existingData,
+          id: fbUser.uid,
+          email: fbUser.email || cleanEmail,
+          grade: existingData.grade ? (Number(existingData.grade) as GradeLevel) : undefined,
+        };
         if (isAdmin || userAccount.role === 'admin') {
           userAccount.role = 'admin';
           userAccount.customClaims = { admin: true, role: 'admin' };
         } else {
           userAccount.role = userAccount.role || 'student';
-          userAccount.customClaims = { admin: false, role: 'student' };
+          userAccount.customClaims = { admin: false, role: userAccount.role };
         }
-        userAccount.email = fbUser.email || cleanEmail;
+        // Only write back if admin metadata changed
+        if (isAdmin && existingData.role !== 'admin') {
+          await setDoc(userRef, userAccount, { merge: true }).catch(console.warn);
+        }
       } else {
         userAccount = {
           id: fbUser.uid,
@@ -310,6 +343,8 @@ export const AuthService = {
           username: fbUser.email?.split('@')[0] || `user_${fbUser.uid.slice(0, 6)}`,
           fullName: isAdmin ? 'Cô Triệu Mai Hường (Admin)' : (fbUser.displayName || 'Học Sinh'),
           role: isAdmin ? 'admin' : 'student',
+          grade: isAdmin ? undefined : 3,
+          schoolClass: isAdmin ? undefined : 'Lớp 3',
           status: 'active',
           avatar: isAdmin ? '👩‍🏫' : '👦',
           stars: isAdmin ? 999 : 10,
@@ -320,9 +355,12 @@ export const AuthService = {
             role: isAdmin ? 'admin' : 'student',
           },
         };
+        const sanitized = Object.fromEntries(
+          Object.entries(userAccount).filter(([, v]) => v !== undefined)
+        );
+        await setDoc(userRef, sanitized, { merge: true }).catch(console.warn);
       }
 
-      await setDoc(userRef, userAccount, { merge: true });
       this.setCurrentUser(userAccount);
       return { success: true, user: userAccount };
     } catch (err: unknown) {
@@ -343,7 +381,7 @@ export const AuthService = {
   },
 
   // Register new student account with Firebase Authentication (Email + Password)
-  // Per requirement 7: Regular users can never grant themselves Admin claims
+  // Regular users can never grant themselves Admin claims
   async registerWithEmail(data: {
     email: string;
     password: string;
@@ -352,8 +390,9 @@ export const AuthService = {
     avatar?: string;
   }): Promise<{ success: boolean; user?: UserAccount; message?: string }> {
     try {
-      const cleanEmail = data.email.trim();
-      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, data.password);
+      const cleanEmail = data.email.trim().toLowerCase();
+      const normalizedGrade = (Number(data.grade) || 3) as GradeLevel;
+      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, data.password.trim());
       const fbUser = cred.user;
 
       const newAccount: UserAccount = {
@@ -362,10 +401,10 @@ export const AuthService = {
         username: cleanEmail.split('@')[0] || `hs_${fbUser.uid.slice(0, 6)}`,
         fullName: data.fullName.trim(),
         role: 'student', // ALWAYS student on self-registration
-        grade: data.grade,
-        schoolClass: `Lớp ${data.grade}`,
+        grade: normalizedGrade,
+        schoolClass: `Lớp ${normalizedGrade}`,
         status: 'active',
-        avatar: data.avatar || (data.grade === 3 ? '👦' : data.grade === 4 ? '👧' : '🚀'),
+        avatar: data.avatar || (normalizedGrade === 3 ? '👦' : normalizedGrade === 4 ? '👧' : '🚀'),
         stars: 10,
         badges: ['Tân binh chăm chỉ', 'Học liệu số KNTT'],
         createdAt: new Date().toISOString().split('T')[0],
@@ -375,22 +414,20 @@ export const AuthService = {
         },
       };
 
-      // Save sanitized user profile to Firestore (never saves password in Firestore)
-      await setDoc(doc(db, 'users', fbUser.uid), newAccount);
+      const sanitized = Object.fromEntries(
+        Object.entries(newAccount).filter(([, v]) => v !== undefined)
+      );
 
-      // Re-fetch confirmed profile directly from Firestore users collection
-      let syncedUser = newAccount;
+      // Save sanitized user profile to Firestore (never saves password in Firestore)
       try {
-        const snap = await getDoc(doc(db, 'users', fbUser.uid));
-        if (snap.exists()) {
-          syncedUser = snap.data() as UserAccount;
-        }
-      } catch (e) {
-        console.warn('[Firestore] Profile re-fetch notice:', e);
+        await setDoc(doc(db, 'users', fbUser.uid), sanitized);
+      } catch (fsErr) {
+        console.warn('[Firestore] Profile save notice after email register:', fsErr);
       }
 
-      this.setCurrentUser(syncedUser);
-      return { success: true, user: syncedUser };
+      // Also save locally for seamless cache
+      this.setCurrentUser(newAccount);
+      return { success: true, user: newAccount };
     } catch (err: unknown) {
       console.error('[Firebase Auth] registerWithEmail error:', err);
       const code = (err as { code?: string })?.code;
@@ -414,14 +451,17 @@ export const AuthService = {
     passwordInput: string
   ): Promise<{ success: boolean; user?: UserAccount; message?: string }> {
     const cleanUser = usernameInput.trim();
-    // If input is an email, authenticate via Firebase Auth directly
-    if (cleanUser.includes('@')) {
-      return this.signInWithEmail(cleanUser, passwordInput);
-    }
     const cleanPass = passwordInput.trim();
 
+    // If input is an email, authenticate via Firebase Auth directly
+    if (cleanUser.includes('@')) {
+      return this.signInWithEmail(cleanUser, cleanPass);
+    }
+
+    const lowerUser = cleanUser.toLowerCase();
+
     // Check rate limit
-    const rateCheck = this.getRateLimitStatus(cleanUser);
+    const rateCheck = this.getRateLimitStatus(lowerUser);
     if (rateCheck.isBlocked) {
       return {
         success: false,
@@ -429,27 +469,36 @@ export const AuthService = {
       };
     }
 
-    // Load accounts from Firestore first or local
-    let accounts: UserAccount[] = [];
+    // 1. Primary path: authenticate student/teacher username directly against Firebase Auth
+    // using the synthetic email `${username}@hoclieu.edu.vn`
+    const syntheticEmail = `${lowerUser}@hoclieu.edu.vn`;
     try {
-      const snap = await getDocs(collection(db, 'users'));
-      if (!snap.empty) {
-        accounts = snap.docs.map((d) => d.data() as UserAccount);
+      const fbRes = await this.signInWithEmail(syntheticEmail, cleanPass);
+      if (fbRes.success && fbRes.user) {
+        this.clearFailedAttempts(lowerUser);
+        return fbRes;
       }
-    } catch (e) {
-      console.warn('[Firestore] Login lookup query failed, fallback to local:', e);
-    }
-    if (accounts.length === 0) {
-      accounts = this.getAllAccounts();
+      // If account exists in Firebase Auth but is locked or pending, return that message directly
+      if (fbRes.message && (fbRes.message.includes('tạm khóa') || fbRes.message.includes('chờ Thầy/Cô'))) {
+        return fbRes;
+      }
+    } catch {
+      // Fall through to local/demo lookup
     }
 
-    const matched = accounts.find((a) => a.username.toLowerCase() === cleanUser);
+    // 2. Fallback path: local cached & demo accounts (e.g., hocsinh3, giaovien, admin)
+    const accounts = this.getAllAccounts();
+    const matched = accounts.find((a) => a.username.toLowerCase() === lowerUser);
 
     if (!matched) {
-      this.recordFailedAttempt(cleanUser);
+      const fails = this.recordFailedAttempt(lowerUser);
+      const remaining = Math.max(0, 5 - fails);
       return {
         success: false,
-        message: 'Tên đăng nhập không tồn tại! Các em hoặc Thầy/Cô hãy kiểm tra lại nhé.',
+        message:
+          remaining > 0
+            ? 'Tên đăng nhập hoặc mật khẩu chưa chính xác! Các em hãy kiểm tra lại nhé.'
+            : 'Nhập sai quá 5 lần. Hệ thống tạm khóa 60 giây để bảo vệ tài khoản!',
       };
     }
 
@@ -470,14 +519,12 @@ export const AuthService = {
 
     // Password verification using SHA-256 hash
     let isPasswordCorrect = false;
-
     if (matched.passwordHash) {
       const computedHash = await hashPassword(cleanPass, matched.salt || DEFAULT_SALT);
       if (computedHash === matched.passwordHash) {
         isPasswordCorrect = true;
       }
     } else if (matched.password) {
-      // Legacy check fallback, then immediately upgrade to hash
       if (matched.password === cleanPass) {
         isPasswordCorrect = true;
         const newHash = await hashPassword(cleanPass, DEFAULT_SALT);
@@ -487,13 +534,12 @@ export const AuthService = {
         this.saveAccountToFirestore(matched).catch(console.error);
       }
     } else {
-      // Demo password fallback
-      if (cleanUser === 'admin' && cleanPass === 'admin123') isPasswordCorrect = true;
-      if (cleanUser !== 'admin' && cleanPass === '123456') isPasswordCorrect = true;
+      if (lowerUser === 'admin' && cleanPass === 'admin123') isPasswordCorrect = true;
+      if (lowerUser !== 'admin' && cleanPass === '123456') isPasswordCorrect = true;
     }
 
     if (!isPasswordCorrect) {
-      const fails = this.recordFailedAttempt(cleanUser);
+      const fails = this.recordFailedAttempt(lowerUser);
       const remaining = Math.max(0, 5 - fails);
       return {
         success: false,
@@ -504,10 +550,7 @@ export const AuthService = {
       };
     }
 
-    // Success! Clear failed attempts
-    this.clearFailedAttempts(cleanUser);
-
-    // Sanitize user before saving session
+    this.clearFailedAttempts(lowerUser);
     const { password: _p, ...cleanUserAccount } = matched;
     this.setCurrentUser(cleanUserAccount);
     return { success: true, user: cleanUserAccount };
@@ -521,13 +564,14 @@ export const AuthService = {
       const { password: _p, ...clean } = matched;
       this.setCurrentUser(clean);
       this.clearFailedAttempts(clean.username);
-      this.saveAccountToFirestore(clean).catch(console.error);
       return clean;
     }
     return null;
   },
 
   // Register / Add new student account
+  // isAdminCreating = false: student self-registers and signs directly into primary Firebase Auth
+  // isAdminCreating = true: Admin provisions student via secondary app without disrupting Admin session
   async register(
     accountData: {
       fullName: string;
@@ -537,42 +581,66 @@ export const AuthService = {
       schoolClass: string;
       avatar?: string;
     },
-    autoActivate: boolean = true
+    autoActivate: boolean = true,
+    isAdminCreating: boolean = false
   ): Promise<{ success: boolean; message: string; user?: UserAccount }> {
     const cleanUsername = accountData.username.trim().toLowerCase();
-
-    // Check duplicate username across remote and local
-    const accounts = await this.fetchAllAccounts();
-    if (accounts.some((a) => a.username && a.username.toLowerCase() === cleanUsername)) {
-      return {
-        success: false,
-        message: `Tên đăng nhập "${cleanUsername}" đã có bạn khác sử dụng! Em vui lòng chọn tên đăng nhập khác nhé.`,
-      };
-    }
+    const cleanPassword = accountData.password.trim();
+    const normalizedGrade = (Number(accountData.grade) || 3) as GradeLevel;
 
     // 1. Construct valid email for Firebase Authentication
     const constructedEmail = cleanUsername.includes('@')
       ? cleanUsername
       : `${cleanUsername}@hoclieu.edu.vn`;
 
-    // 2. Provision user in Firebase Authentication (without disrupting current Admin session)
-    let createdUid = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    // 2. Provision user in Firebase Authentication
+    let createdUid: string;
     try {
-      createdUid = await createFirebaseAuthUserByAdmin(constructedEmail, accountData.password.trim());
-      console.log('[Firebase Auth] Successfully provisioned Auth user:', constructedEmail, 'UID:', createdUid);
-    } catch (authErr: any) {
-      console.warn('[Firebase Auth] Notice during Auth user provision:', authErr?.message || authErr);
-      if (authErr?.code === 'auth/email-already-in-use') {
+      if (isAdminCreating) {
+        // Admin creating a student: check duplicate across accounts first and use secondary app
+        const accounts = await this.fetchAllAccounts();
+        if (accounts.some((a) => a.username && a.username.toLowerCase() === cleanUsername)) {
+          return {
+            success: false,
+            message: `Tên đăng nhập "${cleanUsername}" đã có bạn khác sử dụng! Vui lòng chọn tên đăng nhập khác.`,
+          };
+        }
+        createdUid = await createFirebaseAuthUserByAdmin(constructedEmail, cleanPassword);
+      } else {
+        // Student self-registration: sign directly into primary Firebase Auth instance
+        const cred = await createUserWithEmailAndPassword(auth, constructedEmail, cleanPassword);
+        createdUid = cred.user.uid;
+      }
+    } catch (authErr: unknown) {
+      const code = (authErr as { code?: string })?.code;
+      console.warn('[Firebase Auth] Register notice:', code || authErr);
+      if (code === 'auth/email-already-in-use') {
         return {
           success: false,
-          message: `Email hoặc Tên đăng nhập "${cleanUsername}" đã tồn tại trong Firebase Auth! Vui lòng chọn tên khác.`,
+          message: `Tên đăng nhập "${cleanUsername}" đã có bạn khác sử dụng! Em vui lòng chọn tên đăng nhập khác nhé.`,
         };
       }
+      if (code === 'auth/weak-password') {
+        return {
+          success: false,
+          message: 'Mật khẩu cần tối thiểu 6 ký tự!',
+        };
+      }
+      if (code === 'auth/invalid-email') {
+        return {
+          success: false,
+          message: 'Tên đăng nhập không hợp lệ. Chỉ dùng chữ cái không dấu, số và dấu gạch dưới (_).',
+        };
+      }
+      return {
+        success: false,
+        message: 'Không thể tạo tài khoản lúc này. Em vui lòng kiểm tra kết nối mạng và thử lại nhé!',
+      };
     }
 
-    // 3. Hash password securely with fresh salt
+    // 3. Hash password securely with fresh salt (never store plaintext password)
     const salt = `salt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const passwordHash = await hashPassword(accountData.password.trim(), salt);
+    const passwordHash = await hashPassword(cleanPassword, salt);
 
     const newAcc: UserAccount = {
       id: createdUid,
@@ -582,10 +650,10 @@ export const AuthService = {
       salt,
       fullName: accountData.fullName.trim(),
       role: 'student',
-      grade: accountData.grade,
-      schoolClass: accountData.schoolClass.trim(),
-      avatar: accountData.avatar || (accountData.grade === 3 ? '👦' : accountData.grade === 4 ? '👧' : '🚀'),
-      stars: 5, // Welcome gift
+      grade: normalizedGrade,
+      schoolClass: accountData.schoolClass.trim() || `Lớp ${normalizedGrade}`,
+      avatar: accountData.avatar || (normalizedGrade === 3 ? '👦' : normalizedGrade === 4 ? '👧' : '🚀'),
+      stars: 5,
       badges: ['Tân binh chăm chỉ', 'Kết nối tri thức'],
       status: autoActivate ? 'active' : 'pending',
       createdAt: new Date().toISOString().split('T')[0],
@@ -595,28 +663,20 @@ export const AuthService = {
       },
     };
 
-    // Save to Firestore and local
+    // Save to Firestore and local cache
     await this.saveAccountToFirestore(newAcc);
 
-    // Re-fetch confirmed record directly from Firestore users collection
-    let syncedUser = newAcc;
-    try {
-      const snap = await getDoc(doc(db, 'users', newAcc.id));
-      if (snap.exists()) {
-        syncedUser = snap.data() as UserAccount;
-      }
-    } catch (e) {
-      console.warn('[Firestore] User re-fetch notice:', e);
+    // Only set active session if student is registering themselves (never overwrite Admin's session!)
+    if (!isAdminCreating) {
+      this.setCurrentUser(newAcc);
     }
-
-    this.setCurrentUser(syncedUser);
 
     return {
       success: true,
       message: autoActivate
         ? 'Chúc mừng! Em đã tạo tài khoản thành công.'
         : 'Chúc mừng! Em đã đăng ký tài khoản thành công. Tài khoản sẽ sớm được Thầy/Cô kích hoạt!',
-      user: syncedUser,
+      user: newAcc,
     };
   },
 
@@ -776,24 +836,44 @@ export const AuthService = {
       const userRef = doc(db, 'users', fbUser.uid);
       const snap = await getDoc(userRef);
 
+      const cleanEmail = (fbUser.email || '').toLowerCase();
+      const SYSTEM_ADMIN_EMAILS = [
+        'maihuong2531990@gmail.com',
+        'huong.trieumai@gmail.com',
+      ];
+      const isSystemAdmin = SYSTEM_ADMIN_EMAILS.includes(cleanEmail);
+
       let userAccount: UserAccount;
       if (snap.exists()) {
         userAccount = snap.data() as UserAccount;
+        if (isSystemAdmin && userAccount.role !== 'admin') {
+          userAccount.role = 'admin';
+          userAccount.customClaims = { admin: true, role: 'admin' };
+          await setDoc(userRef, userAccount, { merge: true }).catch(console.warn);
+        }
       } else {
         userAccount = {
           id: fbUser.uid,
+          email: fbUser.email || undefined,
           username: fbUser.email?.split('@')[0] || `user_${fbUser.uid.slice(0, 6)}`,
           fullName: fbUser.displayName || 'Người dùng Google',
-          role: preferredRole === 'teacher' ? 'teacher' : 'student',
+          role: isSystemAdmin ? 'admin' : 'student',
           grade: 3,
-          schoolClass: preferredRole === 'teacher' ? undefined : '3A',
+          schoolClass: isSystemAdmin ? undefined : '3A',
           status: 'active',
-          avatar: preferredRole === 'teacher' ? '👩‍🏫' : '🎒',
-          stars: 10,
+          avatar: isSystemAdmin ? '👩‍🏫' : '🎒',
+          stars: isSystemAdmin ? 999 : 10,
           badges: ['Tài khoản Google liên kết'],
           createdAt: new Date().toISOString().split('T')[0],
+          customClaims: {
+            admin: isSystemAdmin,
+            role: isSystemAdmin ? 'admin' : 'student',
+          },
         };
-        await setDoc(userRef, userAccount);
+        const sanitized = Object.fromEntries(
+          Object.entries(userAccount).filter(([, v]) => v !== undefined)
+        );
+        await setDoc(userRef, sanitized).catch(console.warn);
       }
 
       this.setCurrentUser(userAccount);

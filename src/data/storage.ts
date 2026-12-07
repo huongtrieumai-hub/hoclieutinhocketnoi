@@ -25,62 +25,63 @@ export const StorageService = {
       const data = localStorage.getItem(STORAGE_KEYS.LESSONS);
       if (data !== null) {
         const stored: Lesson[] = JSON.parse(data);
-        return stored.map((l) => {
-          const init = INITIAL_LESSONS.find((il) => il.id === l.id);
-          let updatedLesson = { ...l };
+        if (Array.isArray(stored) && stored.length > 0) {
+          return stored.map((l) => {
+            const init = INITIAL_LESSONS.find((il) => il.id === l.id);
+            let updatedLesson = { ...l, grade: (Number(l.grade) || 3) as Lesson['grade'] };
 
-          if (init && init.section3MindMap?.externalMindMapUrl && !l.section3MindMap?.externalMindMapUrl) {
-            updatedLesson.section3MindMap = {
-              ...updatedLesson.section3MindMap,
-              externalMindMapUrl: init.section3MindMap.externalMindMapUrl,
-              externalMindMapTitle: init.section3MindMap.externalMindMapTitle,
-              allowEmbed: init.section3MindMap.allowEmbed ?? true,
-            };
-          }
+            if (init && init.section3MindMap?.externalMindMapUrl && !l.section3MindMap?.externalMindMapUrl) {
+              updatedLesson.section3MindMap = {
+                ...updatedLesson.section3MindMap,
+                externalMindMapUrl: init.section3MindMap.externalMindMapUrl,
+                externalMindMapTitle: init.section3MindMap.externalMindMapTitle,
+                allowEmbed: init.section3MindMap.allowEmbed ?? true,
+              };
+            }
 
-          // Hydrate 12 question types if lesson has fewer than init
-          if (init && init.section5Games?.questions && (!l.section5Games?.questions || l.section5Games.questions.length < init.section5Games.questions.length)) {
-            updatedLesson.section5Games = {
-              ...updatedLesson.section5Games,
-              questions: init.section5Games.questions,
-            };
-          }
+            if (init && init.section5Games?.questions && (!l.section5Games?.questions || l.section5Games.questions.length < init.section5Games.questions.length)) {
+              updatedLesson.section5Games = {
+                ...updatedLesson.section5Games,
+                questions: init.section5Games.questions,
+              };
+            }
 
-          if (!updatedLesson.requiredWatchSeconds) {
-            updatedLesson.requiredWatchSeconds = init?.requiredWatchSeconds || 180;
-          }
+            if (!updatedLesson.requiredWatchSeconds) {
+              updatedLesson.requiredWatchSeconds = init?.requiredWatchSeconds || 180;
+            }
 
-          // Format knowledge card lines so each sentence after a period has a clean line break
-          if (updatedLesson.section2Knowledge?.cards) {
-            updatedLesson.section2Knowledge.cards = updatedLesson.section2Knowledge.cards.map((c) => ({
-              ...c,
-              details: formatSentenceBreaks(c.details || c.summary),
-              summary: formatSentenceBreaks(c.summary || c.details),
-            }));
-          }
+            if (updatedLesson.section2Knowledge?.cards) {
+              updatedLesson.section2Knowledge.cards = updatedLesson.section2Knowledge.cards.map((c) => ({
+                ...c,
+                details: formatSentenceBreaks(c.details || c.summary),
+                summary: formatSentenceBreaks(c.summary || c.details),
+              }));
+            }
 
-          // Clean out unwanted boilerplate instructions from external games
-          if (updatedLesson.externalGames) {
-            updatedLesson.externalGames = updatedLesson.externalGames.map((g) => ({
-              ...g,
-              instructions: g.instructions?.toLowerCase().includes('nối hình ảnh với đáp án đúng') ? '' : g.instructions,
-            }));
-          }
+            if (updatedLesson.externalGames) {
+              updatedLesson.externalGames = updatedLesson.externalGames.map((g) => ({
+                ...g,
+                instructions: g.instructions?.toLowerCase().includes('nối hình ảnh với đáp án đúng') ? '' : g.instructions,
+              }));
+            }
 
-          return updatedLesson;
-        });
+            return updatedLesson;
+          });
+        }
       }
     } catch (e) {
       console.error('Error reading lessons from storage:', e);
     }
-    // Initialize with mock data
+    // Initialize with mock data if cache is missing or empty
     localStorage.setItem(STORAGE_KEYS.LESSONS, JSON.stringify(INITIAL_LESSONS));
     return INITIAL_LESSONS;
   },
 
   saveLessons(lessons: Lesson[]): void {
     try {
-      localStorage.setItem(STORAGE_KEYS.LESSONS, JSON.stringify(lessons));
+      if (Array.isArray(lessons) && lessons.length > 0) {
+        localStorage.setItem(STORAGE_KEYS.LESSONS, JSON.stringify(lessons));
+      }
     } catch (e) {
       console.error('Error saving lessons:', e);
     }
@@ -217,7 +218,10 @@ export const StorageService = {
       console.error('Error saving progress:', e);
     }
 
-    const uid = userId || localStorage.getItem('hoc_lieu_tin_hoc_current_user_v1');
+    const uid =
+      userId ||
+      localStorage.getItem('hoc_lieu_tin_hoc_current_user_v2') ||
+      localStorage.getItem('hoc_lieu_tin_hoc_current_user_v1');
     if (uid) {
       try {
         const parsed = typeof uid === 'string' && uid.startsWith('{') ? JSON.parse(uid).id : uid;
@@ -226,7 +230,7 @@ export const StorageService = {
             console.warn('[StorageService] Error syncing progress to Firestore:', err)
           );
         }
-      } catch (e) {
+      } catch {
         // ignore JSON parse
       }
     }
@@ -473,6 +477,9 @@ export const StorageService = {
         if (incomingTopics.length > 0) {
           this.saveTopics(incomingTopics);
         }
+        FirestoreService.syncLessonsToCloud(incomingLessons, incomingTopics).catch((err) =>
+          console.warn('[StorageService] Cloud sync after replace import skipped:', err)
+        );
         return {
           success: true,
           message: `Đã khôi phục toàn bộ ${incomingLessons.length} bài học thành công!`,
@@ -493,6 +500,7 @@ export const StorageService = {
         });
         this.saveLessons(currentLessons);
 
+        let updatedTopics: Topic[] | undefined;
         if (incomingTopics.length > 0) {
           const currentTopics = this.getTopics();
           incomingTopics.forEach((newTop) => {
@@ -504,7 +512,12 @@ export const StorageService = {
             }
           });
           this.saveTopics(currentTopics);
+          updatedTopics = currentTopics;
         }
+
+        FirestoreService.syncLessonsToCloud(incomingLessons, updatedTopics).catch((err) =>
+          console.warn('[StorageService] Cloud sync after merge import skipped:', err)
+        );
 
         return {
           success: true,
@@ -535,12 +548,17 @@ export const StorageService = {
     return DEFAULT_BANNER_CONFIG;
   },
 
-  saveBannerConfig(config: BannerConfig): void {
+  // Local-only cache update (used inside Firestore onSnapshot so it never triggers a write loop)
+  cacheBannerConfig(config: BannerConfig): void {
     try {
       localStorage.setItem(STORAGE_KEYS.BANNER, JSON.stringify(config));
     } catch (e) {
-      console.error('Error saving banner config to storage:', e);
+      console.error('Error caching banner config to storage:', e);
     }
+  },
+
+  saveBannerConfig(config: BannerConfig): void {
+    this.cacheBannerConfig(config);
     FirestoreService.saveBannerConfig(config).catch((err) =>
       console.warn('[StorageService] Error syncing banner config to Firestore:', err)
     );
@@ -549,5 +567,8 @@ export const StorageService = {
   resetToDefaultMockData(): void {
     localStorage.setItem(STORAGE_KEYS.LESSONS, JSON.stringify(INITIAL_LESSONS));
     localStorage.setItem(STORAGE_KEYS.TOPICS, JSON.stringify(INITIAL_TOPICS));
+    FirestoreService.syncLessonsToCloud(INITIAL_LESSONS, INITIAL_TOPICS).catch((err) =>
+      console.warn('[StorageService] Cloud sync after reset skipped:', err)
+    );
   },
 };

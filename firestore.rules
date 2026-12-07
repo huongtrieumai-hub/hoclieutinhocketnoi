@@ -2,93 +2,208 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Helper functions
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== PRIMITIVES ====================
     function isValidId(id) {
-      return id is string && id.size() > 0 && id.size() <= 128;
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
     }
 
     function isSignedIn() {
       return request.auth != null;
     }
 
-    // Custom Claims or Verified Admin Email check for Admin: verified by Firebase Authentication token
-    function isAdmin() {
-      return isSignedIn() && (
-        request.auth.token.admin == true ||
-        request.auth.token.role == 'admin' ||
-        request.auth.token.email == 'maihuong2531990@gmail.com' ||
-        request.auth.token.email == 'huong.trieumai@gmail.com'
-      );
-    }
-
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    // Health-check / test document
-    match /test/{docId} {
-      allow read, write: if true;
-    }
-
-    // Lessons - Public read for all students, write/delete allowed with valid ID for curriculum management
-    match /lessons/{lessonId} {
-      allow read: if true;
-      allow write: if isValidId(lessonId);
-    }
-
-    // Topics - Public read for all, write allowed with valid ID for curriculum standardization
-    match /topics/{topicId} {
-      allow read: if true;
-      allow write: if isValidId(topicId);
-    }
-
-    // Study sessions - Log student learning time
-    // Students can read/create their sessions; Admin can view all and manage
-    match /studySessions/{sessionId} {
-      allow read: if true;
-      allow create: if isValidId(sessionId);
-      allow update, delete: if isAdmin() && isValidId(sessionId);
-    }
-
-    // Quiz scores - Record quiz results
-    // Students can read and create their own scores; Admin can view all
-    match /scores/{scoreId} {
-      allow read: if true;
-      allow create: if isValidId(scoreId);
-      allow update, delete: if isAdmin() && isValidId(scoreId);
-    }
-
-    // User progress and stars
-    match /userProgress/{userId} {
-      allow read: if true;
-      allow create, update: if isValidId(userId);
-      allow delete: if isAdmin() && isValidId(userId);
-    }
-
-    // Users profile collection
-    // Enforce that all self-registered new accounts must strictly be 'student'
-    match /users/{userId} {
-      allow read: if true;
-      allow create: if isValidId(userId)
-        && (!('role' in request.resource.data) || request.resource.data.role == 'student' || isAdmin());
-      allow update: if isValidId(userId) && (
-        isAdmin() ||
-        (isOwner(userId) && (!('role' in request.resource.data) || request.resource.data.role == resource.data.role))
+    // Verified Admin / Teacher role check using custom claims, verified admin email, or server-stored role
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        request.auth.token.role == 'admin' ||
+        (request.auth.token.email_verified == true && (
+          request.auth.token.email == 'huong.trieumai@gmail.com' ||
+          request.auth.token.email == 'maihuong2531990@gmail.com'
+        )) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'teacher'])
       );
-      allow delete: if isAdmin() && isValidId(userId);
     }
 
-    // Classes collection
+    // ==================== VALIDATION BLUEPRINTS ====================
+    function isValidLesson(data) {
+      return data.keys().hasAll(['id', 'grade', 'topicId', 'title'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && (data.grade is number || data.grade is int) && data.grade >= 3 && data.grade <= 5
+        && data.topicId is string && data.topicId.size() > 0 && data.topicId.size() <= 128
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 300;
+    }
+
+    function isValidTopic(data) {
+      return data.keys().hasAll(['id', 'name', 'grade'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 300
+        && (data.grade is number || data.grade is int) && data.grade >= 3 && data.grade <= 5;
+    }
+
+    function isValidClass(data) {
+      return data.keys().hasAll(['id', 'name', 'grade'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 64
+        && (data.grade is number || data.grade is int) && data.grade >= 3 && data.grade <= 5;
+    }
+
+    function isValidStudySession(data) {
+      return data.keys().hasAll(['id', 'lessonId', 'studentName'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.lessonId is string && data.lessonId.size() > 0 && data.lessonId.size() <= 128
+        && data.studentName is string && data.studentName.size() > 0 && data.studentName.size() <= 200
+        && (!('durationSeconds' in data) || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400));
+    }
+
+    function isValidScore(data) {
+      return data.keys().hasAll(['id', 'lessonId', 'studentName', 'score'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.lessonId is string && data.lessonId.size() > 0 && data.lessonId.size() <= 128
+        && data.studentName is string && data.studentName.size() > 0 && data.studentName.size() <= 200
+        && data.score is number && data.score >= 0 && data.score <= 1000;
+    }
+
+    function isValidUserProgress(data) {
+      return data.keys().hasAll(['completedLessons', 'starsEarned'])
+        && data.completedLessons is list && data.completedLessons.size() <= 500
+        && data.starsEarned is number && data.starsEarned >= 0 && data.starsEarned <= 100000;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['id', 'username', 'fullName', 'role'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.username is string && data.username.size() > 0 && data.username.size() <= 128
+        && data.fullName is string && data.fullName.size() > 0 && data.fullName.size() <= 200
+        && data.role in ['student', 'teacher', 'admin']
+        && (!('status' in data) || data.status in ['active', 'pending', 'locked'])
+        && (!('stars' in data) || (data.stars is number && data.stars >= 0 && data.stars <= 100000));
+    }
+
+    function isValidSetting(data) {
+      return data.keys().size() > 0 && data.keys().size() <= 30;
+    }
+
+    // ==================== COLLECTIONS ====================
+
+    // Startup connection test document
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+    }
+
+    // Lessons: public real-time read for all students and visitors; Admin/Teacher write
+    match /lessons/{lessonId} {
+      allow get: if isValidId(lessonId);
+      allow list: if true;
+      allow create: if isValidId(lessonId) && isValidLesson(incoming()) && isAdmin();
+      allow update: if isValidId(lessonId) && isValidLesson(incoming()) && isAdmin();
+      allow delete: if isValidId(lessonId) && isAdmin();
+    }
+
+    // Topics: public real-time read for all students and visitors; Admin/Teacher write
+    match /topics/{topicId} {
+      allow get: if isValidId(topicId);
+      allow list: if true;
+      allow create: if isValidId(topicId) && isValidTopic(incoming()) && isAdmin();
+      allow update: if isValidId(topicId) && isValidTopic(incoming()) && isAdmin();
+      allow delete: if isValidId(topicId) && isAdmin();
+    }
+
+    // Classes: public read for class selectors; Admin/Teacher write
     match /classes/{classId} {
-      allow read: if true;
-      allow write: if isValidId(classId);
+      allow get: if isValidId(classId);
+      allow list: if true;
+      allow create: if isValidId(classId) && isValidClass(incoming()) && isAdmin();
+      allow update: if isValidId(classId) && isValidClass(incoming()) && isAdmin();
+      allow delete: if isValidId(classId) && isAdmin();
     }
 
-    // System Settings (Banner config, web app metadata, etc.)
+    // System Settings (Banner config): public read; Admin/Teacher write
     match /settings/{settingId} {
-      allow read: if true;
-      allow write: if isValidId(settingId);
+      allow get: if isValidId(settingId);
+      allow list: if true;
+      allow create: if isValidId(settingId) && isValidSetting(incoming()) && isAdmin();
+      allow update: if isValidId(settingId) && isValidSetting(incoming()) && isAdmin();
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // Study Sessions: Students create/update/read their own sessions; Admin reads/manages all
+    match /studySessions/{sessionId} {
+      allow get: if isValidId(sessionId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().userId == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(sessionId) && isValidStudySession(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() && incoming().userId == request.auth.uid)
+      );
+      allow update: if isValidId(sessionId) && isValidStudySession(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() && existing().userId == request.auth.uid && incoming().userId == existing().userId)
+      );
+      allow delete: if isValidId(sessionId) && isAdmin();
+    }
+
+    // Quiz Scores: Students create/read their own scores; Admin reads/manages all
+    match /scores/{scoreId} {
+      allow get: if isValidId(scoreId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().userId == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(scoreId) && isValidScore(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() && incoming().userId == request.auth.uid)
+      );
+      allow update: if isValidId(scoreId) && isValidScore(incoming()) && isAdmin();
+      allow delete: if isValidId(scoreId) && isAdmin();
+    }
+
+    // User Progress: Owner or Admin
+    match /userProgress/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isValidUserProgress(incoming()) && (isOwner(userId) || isAdmin());
+      allow update: if isValidId(userId) && isValidUserProgress(incoming()) && (isOwner(userId) || isAdmin());
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Users Profile: PII isolated to owner or Admin; self-registration strictly limited to 'student'
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isValidUserProfile(incoming()) && (
+        isAdmin() ||
+        (isOwner(userId) && incoming().id == request.auth.uid && incoming().role == 'student')
+      );
+      allow update: if isValidId(userId) && isValidUserProfile(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(userId) &&
+          incoming().id == existing().id &&
+          incoming().role == existing().role &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'avatar', 'bio', 'grade', 'schoolClass', 'stars', 'badges', 'email', 'username'])
+        )
+      );
+      allow delete: if isValidId(userId) && isAdmin();
     }
   }
 }
-

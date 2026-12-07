@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { Lesson, Topic, StudentScoreRecord, GradeLevel, UserAccount } from '../../types';
 import { StorageService } from '../../data/storage';
+import { FirestoreService } from '../../services/firestoreService';
 import { LessonEditorModal } from './LessonEditorModal';
 import { StudentScoresView } from './StudentScoresView';
 import { TeacherGuideModal } from './TeacherGuideModal';
@@ -76,6 +77,7 @@ export const AdminDashboard: React.FC<Props> = ({
   const [isClaimsGuideOpen, setIsClaimsGuideOpen] = useState(false);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [isDeletingLesson, setIsDeletingLesson] = useState(false);
+  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Student scores
@@ -124,10 +126,36 @@ export const AdminDashboard: React.FC<Props> = ({
   };
 
   const handleSaveLesson = (savedLesson: Lesson, mode: 'publish' | 'draft') => {
-    StorageService.saveLesson(savedLesson);
+    const lessonToSave: Lesson = {
+      ...savedLesson,
+      isPublished: mode === 'publish',
+      status: mode === 'publish' ? 'published' : 'draft',
+    };
+    StorageService.saveLesson(lessonToSave);
     setIsEditorOpen(false);
     onRefreshData();
     confetti({ particleCount: 50, spread: 60 });
+    setToastMessage(
+      mode === 'publish'
+        ? 'Đã xuất bản và đồng bộ bài học trực tuyến theo thời gian thực!'
+        : 'Đã lưu bản nháp bài học thành công!'
+    );
+    setTimeout(() => setToastMessage(null), 3500);
+  };
+
+  const handleSyncAllToCloud = async () => {
+    setIsSyncingCloud(true);
+    try {
+      const { syncedLessons } = await FirestoreService.syncLessonsToCloud(lessons, topics);
+      setToastMessage(`Đã đồng bộ trực tuyến thành công ${syncedLessons} bài học cho tất cả học sinh!`);
+      setTimeout(() => setToastMessage(null), 4000);
+    } catch (err) {
+      console.error('[Admin] Cloud sync error:', err);
+      setToastMessage('Vui lòng đăng nhập bằng tài khoản Giáo viên / Admin để đồng bộ lên máy chủ.');
+      setTimeout(() => setToastMessage(null), 4000);
+    } finally {
+      setIsSyncingCloud(false);
+    }
   };
 
   const handleDeleteLesson = async (id: string) => {
@@ -411,14 +439,26 @@ export const AdminDashboard: React.FC<Props> = ({
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
                 </div>
 
-                {/* Button: Soạn bài học mới */}
-                <button
-                  onClick={handleOpenCreateModal}
-                  className="flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl text-xs font-black shadow-md transition hover:scale-103 cursor-pointer shrink-0"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Soạn bài học mới 🚀</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isSyncingCloud}
+                    onClick={handleSyncAllToCloud}
+                    className="flex items-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl text-xs font-black shadow-md transition cursor-pointer disabled:opacity-60"
+                  >
+                    <UploadCloud className="w-4 h-4" />
+                    <span>{isSyncingCloud ? 'Đang đồng bộ...' : 'Đồng bộ trực tuyến'}</span>
+                  </button>
+
+                  {/* Button: Soạn bài học mới */}
+                  <button
+                    onClick={handleOpenCreateModal}
+                    className="flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl text-xs font-black shadow-md transition hover:scale-103 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Soạn bài học mới 🚀</span>
+                  </button>
+                </div>
               </div>
 
               {/* Filters for Grade and Topic */}

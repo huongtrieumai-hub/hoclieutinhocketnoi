@@ -3,8 +3,8 @@ import { GradeLevel } from '../types';
 import { Sparkles, Trophy, BookOpen } from 'lucide-react';
 
 interface Props {
-  selectedGrade: GradeLevel;
-  onSelectGrade: (grade: GradeLevel) => void;
+  selectedGrade: GradeLevel | 'all';
+  onSelectGrade: (grade: GradeLevel | 'all') => void;
   gradeStats: Record<GradeLevel, { total: number; completed: number }>;
 }
 

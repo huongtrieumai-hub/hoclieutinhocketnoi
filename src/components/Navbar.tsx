@@ -3,8 +3,8 @@ import { GradeLevel, UserAccount } from '../types';
 import { Search, Star, ShieldCheck, Sparkles, LogIn, User, ChevronDown, LogOut, Laptop } from 'lucide-react';
 
 interface Props {
-  selectedGrade: GradeLevel;
-  onSelectGrade: (grade: GradeLevel) => void;
+  selectedGrade: GradeLevel | 'all';
+  onSelectGrade: (grade: GradeLevel | 'all') => void;
   starsEarned: number;
   searchQuery: string;
   onSearchChange: (query: string) => void;
@@ -57,7 +57,17 @@ export const Navbar: React.FC<Props> = ({
               </p>
 
               {/* Grade Menu Positioned DIRECTLY BELOW Slogan */}
-              <div className="flex items-center gap-1.5 mt-1">
+              <div className="flex items-center flex-wrap gap-1.5 mt-1">
+                <button
+                  onClick={() => onSelectGrade('all')}
+                  className={`px-2.5 sm:px-3 py-1 rounded-xl text-[10px] sm:text-xs font-black transition-all cursor-pointer ${
+                    selectedGrade === 'all'
+                      ? 'bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-md scale-102 ring-2 ring-sky-300'
+                      : 'bg-slate-100 hover:bg-sky-50 text-slate-800 border border-slate-200'
+                  }`}
+                >
+                  TẤT CẢ BÀI HỌC
+                </button>
                 {([3, 4, 5] as GradeLevel[]).map((grade) => (
                   <button
                     key={grade}
@@ -168,7 +178,17 @@ export const Navbar: React.FC<Props> = ({
         </div>
 
         {/* Mobile Grade Switcher */}
-        <div className="flex lg:hidden items-center justify-around py-2 border-t border-slate-100">
+        <div className="flex lg:hidden items-center justify-around gap-1 py-2 border-t border-slate-100">
+          <button
+            onClick={() => onSelectGrade('all')}
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-black transition cursor-pointer ${
+              selectedGrade === 'all'
+                ? 'bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-md ring-2 ring-sky-300'
+                : 'text-slate-700 bg-slate-100 hover:bg-sky-50 border border-slate-200'
+            }`}
+          >
+            Tất cả
+          </button>
           {([3, 4, 5] as GradeLevel[]).map((grade) => (
             <button
               key={grade}
